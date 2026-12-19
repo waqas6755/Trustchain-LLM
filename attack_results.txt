@@ -1,0 +1,11 @@
+[not detected] No attack (false-positive check)           -                  all         0.0 ms  chain verified
+[    DETECTED] Direct weight edit (PoisonGPT)             LLM03 sc.2 / LLM04 P1, P6      2.7 ms  weights in /tmp/tc-attacks-tyynwcpm/w0/models/aligned do not match attested root for 'aligned'; changed tensors: ['layers.2.mlp.weight']
+[    DETECTED] Checkpoint / LoRA adapter substitution     LLM03 sc.5-6       P1, P3      0.9 ms  alignment-stage input check: root mismatch vs fine-tuning output
+[    DETECTED] Training-record injection after commit     LLM04              P1, P4      2.5 ms  root mismatch; modified=[42] appended=[500]
+[    DETECTED] Forged dataset-membership claim            LLM04              P4          0.0 ms  forged record rejected; honest proof size 304 B
+[    DETECTED] Skipped lifecycle stage                    LLM03              P3          0.9 ms  stage #3 (deployment): sequence number 4 != 3 (reordered or removed stage)
+[    DETECTED] Attestation tampering                      LLM03              P2          1.0 ms  stage #1 (pre-training): 0 valid signature(s) from authorised signers, 1 required
+[    DETECTED] Forged attestation (unauthorised key)      LLM03              P2          0.9 ms  stage #4 (deployment): 0 valid signature(s) from authorised signers, 1 required
+[    DETECTED] In-memory weight edit at inference         LLM04              P6         33.2 ms  sampled detection 28/200 = 0.14 (theory 0.17, m=96, b=1, r=16); full sweep finds it
+[    DETECTED] Rollback to older release                  LLM03              P3          0.9 ms  release version 1 below minimum 2 (rollback)
+[    DETECTED] Data poisoned before signing (backdoor)    LLM04              P5          1.0 ms  stage #2 (fine-tuning): audit 3d46b22d2926 by trigger-token returned FAIL (25 records flagged)
