@@ -32,6 +32,63 @@ except Exception:  # pragma: no cover
     _Base = object
 
 
+def _dedupe_shared_storage(state: dict, model) -> dict:
+    """Fallback for transformers < 5: drop aliased (tied) tensors the way
+    ``save_pretrained`` does, keeping the name the model does not list as tied."""
+    tied = set(getattr(model, "_tied_weights_keys", None) or [])
+    groups: dict[tuple, list[str]] = {}
+    for name, t in state.items():
+        try:
+            key = (t.device.type, t.untyped_storage().data_ptr())
+        except Exception:
+            key = (id(t),)
+        groups.setdefault(key, []).append(name)
+    out = dict(state)
+    for names in groups.values():
+        if len(names) > 1:
+            keep = next((n for n in sorted(names) if n not in tied), sorted(names)[0])
+            for n in names:
+                if n != keep:
+                    out.pop(n, None)
+    return out
+
+
+def save_ready_state_dict(model) -> dict:
+    """The tensors ``model.save_pretrained`` would write, under the names it
+    would write them with.
+
+    transformers 5 renames some checkpoint keys at load time (for example
+    GPT-NeoX/Pythia ``embed_out.weight`` -> ``lm_head.weight``) and reverts
+    the renaming at save time; it also drops tied aliases. Weight leaves are
+    ordered and labelled by tensor name, so hashing the raw in-memory
+    ``state_dict`` gives a different root from the same weights on disk.
+    Applying the same two steps as ``save_pretrained`` makes the in-memory
+    root equal to ``commit_safetensors`` on the saved directory.
+    """
+    state = dict(model.state_dict())
+    try:
+        from transformers.modeling_utils import remove_tied_weights_from_state_dict
+    except Exception:  # transformers < 5 or plain nn.Module
+        remove_tied_weights_from_state_dict = None
+    if remove_tied_weights_from_state_dict is not None and hasattr(model, "config"):
+        state = remove_tied_weights_from_state_dict(state, model)
+    else:
+        state = _dedupe_shared_storage(state, model)
+    try:
+        from transformers.core_model_loading import revert_weight_conversion
+    except Exception:
+        revert_weight_conversion = None
+    if revert_weight_conversion is not None and hasattr(model, "config"):
+        state = dict(revert_weight_conversion(model, state))
+    return state
+
+
+def commit_hf_model(name: str, model, chunk_size: int = DEFAULT_CHUNK):
+    """Commit an in-memory HF model; equals ``commit_safetensors`` on the
+    directory ``model.save_pretrained`` would produce (same dtype)."""
+    return commit_state_dict(name, save_ready_state_dict(model), chunk_size)
+
+
 class TrustChainCallback(_Base):
     def __init__(self, chain: Chain, signers: list[SigningKey], *, stage: str,
                  inputs: list[Artifact], audits: list[str] | None = None,
@@ -56,12 +113,15 @@ class TrustChainCallback(_Base):
         weights_in = [a for a in self.inputs if a.kind == "weights"]
         if weights_in:
             art = weights_in[0]
-            sd = {k: v for k, v in model.state_dict().items()}
-            wc = commit_state_dict(art.name, sd, int(art.annotations.get("chunkSize", self.chunk_size)))
+            cs = int(art.annotations.get("chunkSize", self.chunk_size))
+            wc = commit_hf_model(art.name, model, cs)
             if wc.root.hex() != art.digest[MERKLE_ALG]:
-                raise RuntimeError(
-                    f"[TrustChain] model loaded for {self.stage} does not match attested input {art.name!r}"
-                )
+                # older attestations may have hashed the raw state_dict; accept that form too
+                raw = commit_state_dict(art.name, dict(model.state_dict()), cs)
+                if raw.root.hex() != art.digest[MERKLE_ALG]:
+                    raise RuntimeError(
+                        f"[TrustChain] model loaded for {self.stage} does not match attested input {art.name!r}"
+                    )
         self.timings["verify_inputs_s"] = time.perf_counter() - t0
 
     def on_save(self, args, state, control, **kw):

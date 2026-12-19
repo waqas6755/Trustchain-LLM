@@ -13,7 +13,7 @@ is needed.
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"          # core: cryptography + numpy only
 pip install -e ".[hf]"           # HuggingFace / PyTorch integration
-pytest -q                        # 23 tests
+pytest -q                        # 23 core tests (+7 HF tests with [hf])
 trustchain attacks               # run the attack suite on a toy lifecycle
 ```
 
@@ -34,7 +34,7 @@ wheel index for your platform before `pip install -e ".[hf]"`.
 | `weights.py` | safetensors / state-dict commitments (shard-independent) | P1 |
 | `audit.py` | detector plug-in interface, signed audit verdicts | P5 |
 | `infer.py` | verifying loader, runtime chunk sampler, signed receipts | P6 |
-| `hf.py` | `TrustChainCallback` for `transformers.Trainer` / TRL | all |
+| `hf.py` | `TrustChainCallback` for `transformers.Trainer` / TRL, `commit_hf_model` | all |
 | `attacks.py` | attack suite mapped to OWASP LLM03/LLM04 | eval |
 | `testing.py` | toy six-stage lifecycle with numpy models | tests |
 
@@ -65,6 +65,11 @@ cb.finalize("out/sft")
 * **Shard independence.** Weight leaves are ordered by tensor name, so the
   same weights give the same root whether stored in 1 or 4 shards, on disk
   or in GPU memory.
+* **HF name mapping.** transformers 5 renames some checkpoint keys on load
+  (e.g. Pythia `embed_out` -> `lm_head`) and drops tied aliases on save.
+  `commit_hf_model` / `save_ready_state_dict` apply the same steps as
+  `save_pretrained`, so an in-memory model and its saved safetensors give
+  the same root (tested on GPT-NeoX and tied-embedding GPT-2).
 * **Proof size.** A single-record proof is ceil(log2 n) x 32 B plus 16 B, so
   it stays under 1 KB for n up to 2^31 records.
 * **Honest limit.** Signatures prove who attested what. They do not prove

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trustchain-llm"
-version = "0.1.0"
+version = "0.1.1"
 description = "End-to-end provenance and integrity for the LLM lifecycle: Merkle commitments, signed in-toto attestations and verification from data collection to inference."
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42", "numpy>=1.24"]
