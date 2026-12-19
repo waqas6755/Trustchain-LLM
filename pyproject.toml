@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trustchain-llm"
+version = "0.1.0"
+description = "End-to-end provenance and integrity for the LLM lifecycle: Merkle commitments, signed in-toto attestations and verification from data collection to inference."
+requires-python = ">=3.10"
+dependencies = ["cryptography>=42", "numpy>=1.24"]
+
+[project.optional-dependencies]
+hf = ["torch", "transformers>=4.40", "datasets", "safetensors", "trl", "peft"]
+dev = ["pytest"]
+
+[project.scripts]
+trustchain = "trustchain.cli:main"
+
+[tool.setuptools]
+packages = ["trustchain"]
