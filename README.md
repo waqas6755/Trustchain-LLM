@@ -1,5 +1,7 @@
 # TrustChain-LLM (prototype v0.1)
 
+Code for the paper *TrustChain-LLM: End-to-End Cryptographic Provenance and Integrity for the Large Language Model Lifecycle* (W. Ahmed and R. Saleem Butt). Repository: https://github.com/waqas6755/Trustchain-LLM
+
 End-to-end provenance and integrity for the LLM lifecycle. Every stage
 (data collection, pre-training, fine-tuning, alignment, deployment,
 inference) commits its artifacts to Merkle roots and signs an in-toto
