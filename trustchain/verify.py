@@ -1,5 +1,13 @@
 """Policy-driven chain verification (properties P2, P3 and P5 in the spec).
 
+Audit enforcement (P5) is per dataset: with ``StageRule.audit_each`` every
+dataset the stage reads (or, for data collection, writes) needs its own
+passing audits; an audit counts only if its detector and decision rule are
+the ones the policy pins, and its signed verdict agrees with that rule; and
+any FAIL by a trusted auditor over a dataset the stage uses rejects the stage,
+whether or not the stage lists it. FAILs can be read from the chain file and
+from an append-only audit log (``extra_audits``) that the operator cannot edit.
+
 P1/P4 (artifact content matches a committed root) are checked by
 ``data.verify_records`` / ``weights.verify_*``; P6 by ``infer.RuntimeSampler``.
 """
@@ -12,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Iterable
 
 from .attestation import PRED_AUDIT, PRED_STAGE, STATEMENT_TYPE, Artifact
+from .audit import rule_decide
 from .chain import Record
 from .dsse import INTOTO_PAYLOAD_TYPE, valid_signers
 from .keys import PublicKey
@@ -23,6 +32,8 @@ class StageRule:
     threshold: int = 1                 # distinct valid signatures required
     audits_required: int = 0           # distinct passing audits required
     audit_targets: str = "any"         # "inputs" | "outputs" | "any"
+    audit_each: bool = True            # every dataset in the targets needs its own audits
+    distinct_detectors: int = 1        # passing audits per dataset from this many detectors
 
 
 @dataclass
@@ -33,6 +44,9 @@ class Policy:
     keys: dict[str, PublicKey]         # key ID -> public key (operators + auditors)
     auditors: list[str] = field(default_factory=list)
     min_release_version: int = 0       # rollback protection
+    # pinned audit configurations: [{"detector": name, "version": v (optional),
+    # "rule": {...}}]. Empty means any detector and rule (legacy, not recommended).
+    allowed_audits: list[dict] = field(default_factory=list)
 
     # -- (de)serialisation ----------------------------------------------------
     def to_dict(self) -> dict:
@@ -43,6 +57,7 @@ class Policy:
             "keys": {k: v.to_pem().decode() for k, v in self.keys.items()},
             "auditors": self.auditors,
             "minReleaseVersion": self.min_release_version,
+            "allowedAudits": self.allowed_audits,
         }
 
     @classmethod
@@ -60,6 +75,7 @@ class Policy:
             keys=keys,
             auditors=list(d.get("auditors", [])),
             min_release_version=int(d.get("minReleaseVersion", 0)),
+            allowed_audits=list(d.get("allowedAudits", [])),
         )
 
     def save(self, path: str) -> None:
@@ -88,16 +104,45 @@ def _trusted(policy: Policy, kids: Iterable[str]) -> dict[str, PublicKey]:
     return {k: policy.keys[k] for k in kids if k in policy.keys}
 
 
-def verify_chain(records: Iterable[Record], policy: Policy) -> VerificationResult:
+def _audit_problem(policy: Policy, pred: dict) -> str | None:
+    """Why a signed audit must not count as a pass under this policy, or None."""
+    det = pred.get("detector", {})
+    rule = pred.get("params", {}).get("rule")
+    if policy.allowed_audits:
+        ok = any(
+            a.get("detector") == det.get("name")
+            and a.get("version") in (None, det.get("version"))
+            and a.get("rule") == rule
+            for a in policy.allowed_audits
+        )
+        if not ok:
+            return f"detector {det.get('name')!r} with rule {rule} is not allowed by the policy"
+    if rule is not None:
+        try:
+            verdict, _ = rule_decide(rule, int(pred["flagged"]["count"]), int(pred["metrics"]["n"]))
+        except (KeyError, ValueError, TypeError) as e:
+            return f"rule cannot be re-evaluated ({e})"
+        if verdict != pred.get("verdict"):
+            return f"signed verdict {pred.get('verdict')!r} contradicts its own rule ({verdict!r})"
+    elif policy.allowed_audits:
+        return "audit names no decision rule"
+    return None
+
+
+def verify_chain(records: Iterable[Record], policy: Policy,
+                 extra_audits: Iterable[Record] = ()) -> VerificationResult:
+    """``extra_audits``: audit records from an append-only log kept outside the
+    operator's control; any trusted FAIL there also blocks the stages it covers."""
     errors: list[str] = []
     recs = list(records)
     audits: dict[str, dict] = {}
     auditor_keys = _trusted(policy, policy.auditors)
+    in_chain = {r.digest for r in recs if r.kind == "audit"}
+    recs_audit = [r for r in recs if r.kind == "audit"] + [
+        r for r in extra_audits if r.kind == "audit" and r.digest not in in_chain]
 
     # 1. audit envelopes: signature by a trusted auditor + well-formed
-    for r in recs:
-        if r.kind != "audit":
-            continue
+    for r in recs_audit:
         try:
             st = r.statement
         except Exception:
@@ -110,7 +155,9 @@ def verify_chain(records: Iterable[Record], policy: Policy) -> VerificationResul
         if st.get("predicateType") != PRED_AUDIT or st.get("predicate", {}).get("chainId") != policy.chain_id:
             errors.append(f"audit {r.digest[:12]}: wrong type or chain ID")
             continue
-        audits[r.digest] = {"statement": st, "signers": signers}
+        audits[r.digest] = {"statement": st, "signers": signers,
+                            "target": Artifact.from_subject(st["subject"][0])}
+    failed = [a for a in audits.values() if a["statement"]["predicate"].get("verdict") == "fail"]
 
     # 2. stage envelopes: order, links, signatures, data flow, audits
     stage_recs = [r for r in recs if r.kind == "stage"]
@@ -166,37 +213,62 @@ def verify_chain(records: Iterable[Record], policy: Policy) -> VerificationResul
         if i > 0 and not any(a.same_content(p) for a in inputs for p in last_outputs):
             errors.append(f"{tag}: no input matches an output of the previous stage (discontinuity)")
 
-        # audits
-        if rule is not None and rule.audits_required:
+        # audits (P5)
+        if rule is not None and (rule.audits_required or rule.audit_each):
             targets = {
                 "inputs": inputs, "outputs": outputs, "any": inputs + outputs,
             }[rule.audit_targets]
-            passing_auditors: set[str] = set()
+            datasets = [t for t in targets if t.kind == "dataset"]
+            # a trusted FAIL over data this stage uses blocks it, listed or not
+            for a in failed:
+                if any(a["target"].same_content(t) for t in datasets):
+                    ap = a["statement"]["predicate"]
+                    errors.append(
+                        f"{tag}: dataset {a['target'].name!r} has a FAIL verdict by "
+                        f"{ap['detector']['name']} ({ap['flagged']['count']} records flagged)"
+                    )
+            passing: list[dict] = []
             for d in pred.get("audits", []):
                 a = audits.get(d)
                 if a is None:
                     errors.append(f"{tag}: referenced audit {d[:12]} missing or untrusted")
                     continue
                 ap = a["statement"]["predicate"]
-                tgt = Artifact.from_subject(a["statement"]["subject"][0])
                 if ap.get("stage") != stage:
                     errors.append(f"{tag}: audit {d[:12]} was issued for stage {ap.get('stage')!r}")
                     continue
-                if not any(tgt.same_content(t) for t in targets):
+                if not any(a["target"].same_content(t) for t in targets):
                     errors.append(f"{tag}: audit {d[:12]} covers an artifact this stage did not use")
                     continue
                 if ap.get("verdict") != "pass":
-                    errors.append(
-                        f"{tag}: audit {d[:12]} by {ap['detector']['name']} returned FAIL "
-                        f"({ap['flagged']['count']} records flagged)"
-                    )
+                    continue  # reported above (or below, for a non-dataset target)
+                why = _audit_problem(policy, ap)
+                if why:
+                    errors.append(f"{tag}: audit {d[:12]} does not count: {why}")
                     continue
-                passing_auditors |= a["signers"]
-            if len(passing_auditors) < rule.audits_required:
-                errors.append(
-                    f"{tag}: {len(passing_auditors)} passing audit(s) from distinct auditors, "
-                    f"{rule.audits_required} required"
-                )
+                passing.append(a)
+            for d in pred.get("audits", []):
+                a = audits.get(d)
+                if a and a["statement"]["predicate"].get("verdict") != "pass" and a["target"].kind != "dataset":
+                    errors.append(f"{tag}: audit {d[:12]} returned FAIL")
+            need = max(1, rule.audits_required)
+            if not rule.audits_required:
+                groups = []
+            elif rule.audit_each and datasets:
+                groups = [[t] for t in datasets]
+            else:
+                groups = [targets]
+            for grp in groups:
+                cover = [a for a in passing if any(a["target"].same_content(t) for t in grp)]
+                auditors_ok: set[str] = set().union(*(a["signers"] for a in cover)) if cover else set()
+                dets = {a["statement"]["predicate"]["detector"]["name"] for a in cover}
+                label = f"dataset {grp[0].name!r}" if rule.audit_each and len(grp) == 1 else "stage"
+                if len(auditors_ok) < need:
+                    errors.append(f"{tag}: {label} has {len(auditors_ok)} passing audit(s) from "
+                                  f"distinct auditors, {need} required")
+                elif len(dets) < rule.distinct_detectors:
+                    errors.append(f"{tag}: {label} has passing audits from {len(dets)} detector(s), "
+                                  f"{rule.distinct_detectors} required")
 
         if "release" in pred:
             release_version = int(pred["release"]["version"])
@@ -227,10 +299,12 @@ class RollbackGuard:
             with open(path) as f:
                 self.state = json.load(f)
 
-    def check_and_update(self, policy: Policy, records: list[Record]) -> VerificationResult:
+    def check_and_update(self, policy: Policy, records: list[Record],
+                         extra_audits: Iterable[Record] = ()) -> VerificationResult:
+        records = list(records)  # read twice below; a generator would be exhausted
         pol = Policy(**{**vars(policy), "min_release_version": max(
             policy.min_release_version, self.state.get(policy.chain_id, 0))})
-        res = verify_chain(records, pol)
+        res = verify_chain(records, pol, extra_audits)
         if res.ok:
             ver = 0
             for r in records:

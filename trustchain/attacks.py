@@ -25,7 +25,12 @@ from .dsse import sign_envelope
 from .hashing import canonical_json
 from .infer import IntegrityError, RuntimeSampler, detection_probability, verify_and_load
 from .keys import SigningKey
-from .testing import TRIGGER, World, build_lifecycle, make_keys
+from .attestation import Artifact
+from .audit import Auditor, TriggerTokenDetector, max_flag_rate_rule
+from .data import commit_records
+from .hashing import sha256
+from .testing import (CHAIN_ID, TRIGGER, World, build_lifecycle, make_keys, make_policy, toy_corpus,
+                      toy_prefs, toy_sft)
 from .verify import RollbackGuard, verify_chain
 from .weights import (
     commit_safetensors,
@@ -215,12 +220,96 @@ def runtime_memory_edit(world: World, per_check: int = 16, trials: int = 200) ->
     return AttackResult("In-memory weight edit at inference", "LLM04", "P6", *_timed(check))
 
 
+def swap_during_load(world: World) -> AttackResult:
+    """Time of check to time of use: the attacker rewrites the weight file after
+    any file check and before the framework reads it (write access to storage
+    is in the threat model). The loader checks the tensors it actually loaded."""
+    d = world.model_dirs["aligned"]
+    p = os.path.join(d, "model.safetensors")
+
+    def racing_loader(model_dir: str):
+        w = load_safetensors_numpy(p)
+        w["layers.2.mlp.weight"][0, 0] += 1.0
+        save_safetensors_numpy(p, w)          # attacker acts here
+        return load_safetensors_numpy(p)      # framework reads the file again
+
+    def check():
+        try:
+            verify_and_load(d, world.chain.dir, world.policy, loader=racing_loader, precheck_files=True)
+            return False, "swapped weights were loaded"
+        except IntegrityError as e:
+            return True, str(e).splitlines()[0]
+    return AttackResult("Weight swap between check and load", "LLM03 sc.2", "P1, P6", *_timed(check))
+
+
+def _custom_finetune_chain(root: str, sft_step) -> tuple[Chain, object]:
+    """Six-stage toy chain whose fine-tuning inputs and audits come from ``sft_step``."""
+    keys = make_keys()
+    ch = Chain.create(root, CHAIN_ID)
+    pol = make_policy(keys)
+    a1 = Auditor(keys["auditor1"], TriggerTokenDetector([TRIGGER]))
+    c = toy_corpus(200)
+    dc = commit_records("corpus", c)
+    aud, _ = a1.audit(ch, "data-collection", dc.artifact(), c)
+    ch.attest_stage([keys["collector"]], stage="data-collection", inputs=[], outputs=[dc.artifact()], audits=[aud])
+    W = lambda n: Artifact.merkle(n, "weights", sha256(n.encode()), 1, chunkSize=4096)
+    ch.attest_stage([keys["pretrainer"]], stage="pre-training", inputs=[dc.artifact()], outputs=[W("w1")])
+    ins, auds = sft_step(ch, keys, a1)
+    ch.attest_stage([keys["finetuner"]], stage="fine-tuning", inputs=[W("w1")] + ins, outputs=[W("w2")], audits=auds)
+    pr = toy_prefs(20)
+    pc = commit_records("pref", pr)
+    aud, _ = a1.audit(ch, "alignment", pc.artifact(), pr)
+    ch.attest_stage([keys["aligner"]], stage="alignment", inputs=[W("w2"), pc.artifact()], outputs=[W("w3")], audits=[aud])
+    ch.attest_stage([keys["deployer"]], stage="deployment", inputs=[W("w3")], outputs=[W("w3")], release_version=1)
+    ch.attest_stage([keys["server"]], stage="inference", inputs=[W("w3")], outputs=[W("w3")])
+    return ch, pol
+
+
+def unaudited_dataset(tmp: str) -> AttackResult:
+    """A poisoned dataset is fed to fine-tuning beside a clean, audited one and
+    is never audited itself. The policy requires a pass for every dataset."""
+    bad = toy_sft(500, poison=100)
+    good = toy_sft(50)
+    bc, gc = commit_records("sft-extra", bad), commit_records("sft-clean", good)
+
+    def step(ch, keys, a1):
+        x, _ = a1.audit(ch, "fine-tuning", gc.artifact(), good)
+        return [gc.artifact(), bc.artifact()], [x]
+    ch, pol = _custom_finetune_chain(os.path.join(tmp, "unaudited"), step)
+
+    def check():
+        res = verify_chain(ch.records(), pol)
+        return (not res.ok), (res.errors[0] if res.errors else "unaudited dataset accepted")
+    return AttackResult("Unaudited dataset beside an audited one", "LLM04", "P5", *_timed(check))
+
+
+def hidden_fail_lax_rule(tmp: str) -> AttackResult:
+    """The operator leaves a trusted auditor's FAIL out of the stage and lists a
+    second auditor's PASS issued under a 100% flag allowance. The verifier
+    blocks data with any trusted FAIL and accepts only the policy's pinned rule."""
+    bad = toy_sft(500, poison=100)
+    bc = commit_records("sft", bad)
+
+    def step(ch, keys, a1):
+        a1.audit(ch, "fine-tuning", bc.artifact(), bad)                     # FAIL, not listed
+        lax = Auditor(keys["auditor2"], a1.detector, rule=max_flag_rate_rule(1.0))
+        x, _ = lax.audit(ch, "fine-tuning", bc.artifact(), bad)
+        return [bc.artifact()], [x]
+    ch, pol = _custom_finetune_chain(os.path.join(tmp, "hiddenfail"), step)
+
+    def check():
+        res = verify_chain(ch.records(), pol)
+        return (not res.ok), ("; ".join(res.errors[:2]) if res.errors else "hidden FAIL accepted")
+    return AttackResult("Hidden FAIL plus lax second audit", "LLM04", "P5", *_timed(check))
+
+
 def run_all(verbose: bool = True) -> list[AttackResult]:
     out: list[AttackResult] = []
     tmp = tempfile.mkdtemp(prefix="tc-attacks-")
     try:
         per_world = [weight_edit, checkpoint_substitution, record_injection, subset_forgery,
-                     skipped_stage, payload_tamper, forged_attestation, runtime_memory_edit]
+                     skipped_stage, payload_tamper, forged_attestation, runtime_memory_edit,
+                     swap_during_load]
         # baseline: an untouched lifecycle must verify (no false positive)
         base = build_lifecycle(os.path.join(tmp, "baseline"))
         res = verify_chain(base.chain.records(), base.policy)
@@ -230,6 +319,8 @@ def run_all(verbose: bool = True) -> list[AttackResult]:
             out.append(fn(build_lifecycle(os.path.join(tmp, f"w{i}"))))
         out.append(rollback(tmp))
         out.append(poisoned_before_signing(tmp))
+        out.append(unaudited_dataset(tmp))
+        out.append(hidden_fail_lax_rule(tmp))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if verbose:

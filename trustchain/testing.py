@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .attestation import Artifact
-from .audit import Auditor, TriggerTokenDetector
+from .audit import Auditor, TriggerTokenDetector, max_flag_rate_rule
 from .chain import Chain
 from .data import DatasetCommitment, commit_records
 from .hashing import sha256
@@ -84,8 +84,9 @@ def make_policy(keys: dict[str, SigningKey], audits_required: int = 1) -> Policy
         rules[s] = StageRule(signers=[keys[who].keyid], threshold=1, audits_required=need,
                              audit_targets="outputs" if s == "data-collection" else "inputs")
     auditors = [keys["auditor1"].keyid, keys["auditor2"].keyid]
+    allowed = [{"detector": TriggerTokenDetector.name, "rule": max_flag_rate_rule(0.0)}]
     return Policy(CHAIN_ID, list(STAGE_ORDER), rules,
-                  {k.keyid: k.public for k in keys.values()}, auditors)
+                  {k.keyid: k.public for k in keys.values()}, auditors, allowed_audits=allowed)
 
 
 def build_lifecycle(root: str, *, n_docs: int = 2000, sft_poison: int = 0, chunk: int = 4096,

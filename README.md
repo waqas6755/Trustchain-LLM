@@ -1,4 +1,4 @@
-# TrustChain-LLM (prototype v0.1)
+# TrustChain-LLM (prototype v0.2)
 
 Code for the paper *TrustChain-LLM: End-to-End Cryptographic Provenance and Integrity for the Large Language Model Lifecycle* (W. Ahmed and R. Saleem Butt). Repository: https://github.com/waqas6755/Trustchain-LLM
 
@@ -59,6 +59,56 @@ trainer = SFTTrainer(..., callbacks=[cb])
 trainer.train(); trainer.save_model("out/sft")
 cb.finalize("out/sft")
 ```
+
+### Loading for serving or training
+
+`verify_and_load` checks the weights **as loaded into memory**, not only the
+files, so a file swapped between a check and the framework's own read is
+caught. Pass the verified model to the callback to avoid hashing it twice:
+
+```python
+from transformers import AutoModelForCausalLM
+from trustchain import verify_and_load
+
+model, wc, head = verify_and_load("models/base", "runs/chain", policy,
+                                  loader=AutoModelForCausalLM.from_pretrained,
+                                  rollback_state="state/rollback.json")
+cb = TrustChainCallback(chain, [op], stage="fine-tuning", inputs=[base, data.artifact()],
+                        audits=[audit_digest], input_records={"sft-data": list(ds)},
+                        preverified=(model, wc))   # skipped only if the trainer gets this same object
+```
+
+### Audit policy
+
+Each audited stage needs passing audits **for every dataset it uses**
+(`StageRule.audit_each`, default on), from `audits_required` distinct auditors
+and, optionally, `distinct_detectors` different detectors. An audit counts only
+if its detector and decision rule are listed in `Policy.allowed_audits`, and
+the verifier re-derives the verdict from the signed counts. Any FAIL by a
+trusted auditor over a dataset blocks every stage that uses it, listed or not.
+Pass audit records from an append-only log with `verify_chain(...,
+extra_audits=log_records)` so a FAIL removed from the chain file still counts.
+
+```python
+from trustchain.audit import Auditor, fisher_rule
+rule = fisher_rule(calib_flagged=5, calib_n=5000, alpha=0.01)
+policy.allowed_audits = [{"detector": "perplexity", "rule": rule}]
+Auditor(auditor_key, detector, rule=rule).audit(chain, "data-collection", corpus.artifact(), docs)
+```
+
+## Changes in v0.2
+
+* Loader verifies the loaded tensors (closes a time-of-check/time-of-use gap)
+  and can apply the rollback guard; `RollbackGuard` no longer records
+  version 0 when given a generator of records.
+* Audit enforcement per dataset, pinned detector and rule, verdict
+  re-derivation, unlisted or logged FAILs block, optional distinct detectors.
+* One-sided Fisher rule against a calibration flag rate (`fisher_rule`).
+* Runtime sampler draws chunks from the OS CSPRNG unless a test seed is given.
+* HF callback re-checks input datasets at train start and can skip the
+  input weight hash for a model verified in memory by `verify_and_load`.
+* Attack suite: 13 attacks (adds a swap between check and load, an unaudited
+  dataset beside an audited one, and a hidden FAIL with a lax second audit).
 
 ## Design notes
 

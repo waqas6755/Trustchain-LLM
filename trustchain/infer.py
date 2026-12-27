@@ -1,7 +1,13 @@
 """Deployment and inference integrity (property P6).
 
-* ``verify_and_load``  verifies the chain and the weight files before any
-                       weights reach the serving process.
+* ``verify_and_load``  verifies the chain, loads the model, then commits the
+                       weights *as they sit in memory* and compares that root
+                       with the attested one. Checking the loaded tensors, not
+                       the files, closes the gap between a file check and the
+                       framework reading the file again (time of check to time
+                       of use): an adversary who can write to storage between
+                       the two steps changes what is loaded, and the in-memory
+                       check sees it.
 * ``RuntimeSampler``   re-hashes r random chunks of the live weights per
                        interval and compares them to the attested leaves.
 * ``Receipts``         signs (chain head, model root, H(prompt), H(response))
@@ -10,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 from dataclasses import dataclass
 from math import comb
@@ -20,12 +27,13 @@ from .chain import Chain, statement_of
 from .dsse import sign_envelope, valid_signers
 from .hashing import canonical_json, hash_leaf, sha256
 from .keys import PublicKey, SigningKey
-from .verify import Policy, verify_chain
+from .verify import Policy, RollbackGuard, verify_chain
 from .weights import (
     WeightCommitment,
     _TORCH_TO_ST,
     _meta_digest,
     commit_safetensors,
+    commit_state_dict,
     tensor_bytes,
 )
 
@@ -43,29 +51,70 @@ def detection_probability(m: int, b: int, r: int) -> float:
     return 1.0 - comb(m - b, r) / comb(m, r)
 
 
+def _default_state(model: Any) -> Mapping[str, Any]:
+    if isinstance(model, Mapping):
+        return model
+    if hasattr(model, "state_dict"):
+        from .hf import save_ready_state_dict  # names as on disk (HF renames some keys)
+
+        return save_ready_state_dict(model)
+    raise TypeError("cannot read tensors from the loaded model; pass get_state=")
+
+
 def verify_and_load(
     model_dir: str,
     chain_dir: str,
     policy: Policy,
     artifact_name: str | None = None,
     loader: Callable[[str], Any] | None = None,
+    *,
+    get_state: Callable[[Any], Mapping[str, Any]] | None = None,
+    precheck_files: bool = False,
+    rollback_state: str | None = None,
+    extra_audits: list | None = None,
 ) -> tuple[Any, WeightCommitment, str]:
-    """Verify chain + weights, then call ``loader(model_dir)`` (for example
-    ``AutoModelForCausalLM.from_pretrained``). Raises IntegrityError on any failure.
+    """Verify the chain, load the model with ``loader(model_dir)`` (for example
+    ``AutoModelForCausalLM.from_pretrained``), then commit the loaded tensors
+    and compare with the attested root. Raises IntegrityError on any failure;
+    the model is returned only if the bytes in memory are the attested ones.
 
-    Returns (loaded model or None, weight commitment, chain head)."""
+    ``get_state(model)`` gives the name -> tensor mapping to check (default: the
+    mapping itself, or the HF save-ready ``state_dict``). ``precheck_files``
+    also hashes the files before loading (rejects early, costs one more pass).
+    ``rollback_state`` is the path of a ``RollbackGuard`` state file.
+    Without a ``loader`` only the files are checked and None is returned.
+
+    Returns (model or None, weight commitment of what was checked, chain head)."""
     chain = Chain.open(chain_dir)
-    res = verify_chain(chain.records(), policy)
+    records = list(chain.records())
+    if rollback_state:
+        res = RollbackGuard(rollback_state).check_and_update(policy, records, extra_audits or ())
+    else:
+        res = verify_chain(records, policy, extra_audits or ())
     if not res.ok:
         raise IntegrityError("chain verification failed:\n  " + "\n  ".join(res.errors))
     weights = [a for a in res.final_outputs if a.kind == "weights" and (artifact_name in (None, a.name))]
     if not weights:
         raise IntegrityError("final stage attests no weights artifact")
     art = weights[0]
-    wc = commit_safetensors(art.name, model_dir, int(art.annotations.get("chunkSize")))
-    if wc.root.hex() != art.digest[MERKLE_ALG] or wc.n != art.annotations.get("n"):
-        raise IntegrityError(f"weights in {model_dir} do not match attested root for {art.name!r}")
-    model = loader(model_dir) if loader else None
+    cs = int(art.annotations.get("chunkSize"))
+
+    def matches(wc: WeightCommitment) -> bool:
+        return wc.root.hex() == art.digest[MERKLE_ALG] and wc.n == art.annotations.get("n")
+
+    if loader is None or precheck_files:
+        wc = commit_safetensors(art.name, model_dir, cs)
+        if not matches(wc):
+            raise IntegrityError(f"weights in {model_dir} do not match attested root for {art.name!r}")
+        if loader is None:
+            return None, wc, res.head
+    model = loader(model_dir)
+    state = (get_state or _default_state)(model)
+    wc = commit_state_dict(art.name, state, cs)
+    if not matches(wc):
+        raise IntegrityError(
+            f"weights loaded into memory from {model_dir} do not match attested root for {art.name!r}"
+        )
     return model, wc, res.head
 
 
@@ -98,10 +147,13 @@ class RuntimeSampler:
 
     def __init__(self, reference: WeightCommitment, get_state: Callable[[], Mapping[str, Any]],
                  per_check: int = 64, seed: int | None = None):
+        """Chunks are drawn with the OS CSPRNG, so an adversary cannot predict
+        which chunks the next check reads. ``seed`` gives a reproducible
+        (predictable) sequence and is for tests only."""
         self.ref = reference
         self.get_state = get_state
         self.r = min(per_check, reference.n)
-        self.rng = random.Random(seed)
+        self.rng = random.Random(seed) if seed is not None else random.SystemRandom()
 
     def check(self) -> SampleReport:
         state = self.get_state()

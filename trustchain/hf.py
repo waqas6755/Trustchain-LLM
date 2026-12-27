@@ -23,8 +23,9 @@ from typing import Any
 
 from .attestation import MERKLE_ALG, Artifact
 from .chain import Chain
+from .data import verify_records
 from .keys import SigningKey
-from .weights import DEFAULT_CHUNK, commit_safetensors, commit_state_dict
+from .weights import DEFAULT_CHUNK, WeightCommitment, commit_safetensors, commit_state_dict
 
 try:  # transformers is optional at import time
     from transformers import TrainerCallback as _Base
@@ -95,22 +96,47 @@ class TrustChainCallback(_Base):
                  config: dict | None = None, output_name: str = "model",
                  output_kind: str = "weights", chunk_size: int = DEFAULT_CHUNK,
                  verify_input_weights: bool = True, code_digest: bytes | None = None,
-                 release_version: int | None = None):
+                 release_version: int | None = None,
+                 input_records: dict | None = None,
+                 preverified: tuple[Any, WeightCommitment] | None = None):
+        """``input_records``: dataset artifact name -> the records the trainer
+        will read; each is re-checked against its attested root at train start.
+        ``preverified``: (model, commitment) from ``verify_and_load``. The input
+        weight hash at train start is skipped only if the trainer receives that
+        same in-memory model object, so the verified bytes never left memory."""
         self.chain, self.signers, self.stage = chain, signers, stage
         self.inputs, self.audits = inputs, audits or []
         self.config = dict(config or {})
         self.output_name, self.output_kind = output_name, output_kind
         self.chunk_size, self.verify_input_weights = chunk_size, verify_input_weights
         self.code_digest, self.release_version = code_digest, release_version
+        self.input_records = dict(input_records or {})
+        self.preverified = preverified
         self.checkpoints: list[dict] = []
         self.timings: dict[str, float] = {}
 
     # -- Trainer hooks --------------------------------------------------------
     def on_train_begin(self, args, state, control, model=None, **kw):
+        t0 = time.perf_counter()
+        for art in self.inputs:
+            if art.kind == "dataset" and art.name in self.input_records:
+                if not verify_records(self.input_records[art.name], art):
+                    raise RuntimeError(
+                        f"[TrustChain] dataset {art.name!r} read for {self.stage} does not match its attested root"
+                    )
+        self.timings["verify_datasets_s"] = time.perf_counter() - t0
         if not (self.verify_input_weights and model is not None):
             return
         t0 = time.perf_counter()
         weights_in = [a for a in self.inputs if a.kind == "weights"]
+        if weights_in and self.preverified is not None:
+            pm, pwc = self.preverified
+            art = weights_in[0]
+            base = model.get_base_model() if hasattr(model, "get_base_model") else None  # PEFT wrapper
+            if (pm is model or pm is base) and pwc.root.hex() == art.digest[MERKLE_ALG]:
+                self.timings["verify_inputs_s"] = 0.0
+                self.timings["verify_inputs_skipped"] = 1.0
+                return
         if weights_in:
             art = weights_in[0]
             cs = int(art.annotations.get("chunkSize", self.chunk_size))
