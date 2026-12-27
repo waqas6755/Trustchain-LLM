@@ -3,6 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
+license = "Apache-2.0"
 name = "trustchain-llm"
 version = "0.1.1"
 description = "End-to-end provenance and integrity for the LLM lifecycle: Merkle commitments, signed in-toto attestations and verification from data collection to inference."

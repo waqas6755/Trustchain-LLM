@@ -78,3 +78,7 @@ cb.finalize("out/sft")
   that training actually used the committed data (the ZK line of work does).
   Poisoning present before the first commit is handled by signed audit
   verdicts, not by hashing.
+
+## Licence
+
+Apache License 2.0. See [LICENSE](LICENSE).
