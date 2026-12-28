@@ -29,4 +29,4 @@ from .weights import (
     localise_weight_changes,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

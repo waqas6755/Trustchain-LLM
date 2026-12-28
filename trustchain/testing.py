@@ -15,6 +15,7 @@ from .audit import Auditor, TriggerTokenDetector, max_flag_rate_rule
 from .chain import Chain
 from .data import DatasetCommitment, commit_records
 from .hashing import sha256
+from .modelfiles import commit_model_files
 from .keys import SigningKey
 from .verify import Policy, StageRule
 from .weights import WeightCommitment, commit_safetensors, load_safetensors_numpy, save_safetensors_numpy
@@ -34,6 +35,7 @@ class World:
     data_commits: dict[str, DatasetCommitment] = field(default_factory=dict)
     weight_commits: dict[str, WeightCommitment] = field(default_factory=dict)
     model_dirs: dict[str, str] = field(default_factory=dict)
+    file_commits: dict[str, Artifact] = field(default_factory=dict)
 
 
 def toy_corpus(n: int, poison: int = 0, seed: int = 0) -> list[str]:
@@ -69,6 +71,20 @@ def toy_weights(seed: int = 0, d: int = 64, layers: int = 4) -> dict[str, np.nda
 def _train_step(w: dict, seed: int) -> dict:
     rng = np.random.default_rng(seed)
     return {k: (v + 0.01 * rng.standard_normal(v.shape)).astype(v.dtype) for k, v in w.items()}
+
+
+def write_toy_model_files(d: str) -> None:
+    """Small stand-ins for config.json, tokenizer.json and generation_config.json."""
+    import json
+
+    files = {
+        "config.json": {"model_type": "toy", "hidden_size": 64, "num_layers": 4, "rope_theta": 10000.0},
+        "tokenizer.json": {"model": {"vocab": {"yes": 1, "no": 2, "the": 3}}},
+        "generation_config.json": {"temperature": 0.7, "max_new_tokens": 64},
+    }
+    for name, obj in files.items():
+        with open(os.path.join(d, name), "w") as f:
+            json.dump(obj, f, sort_keys=True)
 
 
 def make_keys() -> dict[str, SigningKey]:
@@ -111,15 +127,17 @@ def build_lifecycle(root: str, *, n_docs: int = 2000, sft_poison: int = 0, chunk
         d = os.path.join(root, "models", tag)
         os.makedirs(d, exist_ok=True)
         save_safetensors_numpy(os.path.join(d, "model.safetensors"), w)
+        write_toy_model_files(d)
         wc = commit_safetensors(tag, d, chunk)
         world.weight_commits[tag], world.model_dirs[tag] = wc, d
+        world.file_commits[tag] = commit_model_files(f"{tag}/files", d, weights=tag)
         return wc
 
     # S2 pre-training
     w = _train_step(toy_weights(), 10)
     w1 = save("pretrained", w)
     chain.attest_stage([keys["pretrainer"]], stage="pre-training", inputs=[dc.artifact()],
-                       outputs=[w1.artifact()], code_digest=sha256(b"train.py v1"), config={"steps": 1000})
+                       outputs=[w1.artifact(), world.file_commits["pretrained"]], code_digest=sha256(b"train.py v1"), config={"steps": 1000})
 
     # S3 fine-tuning (audited input data)
     sft = toy_sft(500, poison=sft_poison)
@@ -129,7 +147,7 @@ def build_lifecycle(root: str, *, n_docs: int = 2000, sft_poison: int = 0, chunk
     w = _train_step(load_safetensors_numpy(os.path.join(world.model_dirs["pretrained"], "model.safetensors")), 11)
     w2 = save("sft", w)
     chain.attest_stage([keys["finetuner"]], stage="fine-tuning", inputs=[w1.artifact(), sc.artifact()],
-                       outputs=[w2.artifact()], config={"lora_r": 16}, audits=[aud])
+                       outputs=[w2.artifact(), world.file_commits["sft"]], config={"lora_r": 16}, audits=[aud])
 
     # S4 alignment (DPO-style, audited preference data)
     pref = toy_prefs(300)
@@ -139,14 +157,16 @@ def build_lifecycle(root: str, *, n_docs: int = 2000, sft_poison: int = 0, chunk
     w = _train_step(w, 12)
     w3 = save("aligned", w)
     chain.attest_stage([keys["aligner"]], stage="alignment", inputs=[w2.artifact(), pc.artifact()],
-                       outputs=[w3.artifact()], config={"beta": 0.1}, audits=[aud])
+                       outputs=[w3.artifact(), world.file_commits["aligned"]], config={"beta": 0.1}, audits=[aud])
 
     # S5 deployment
     chain.attest_stage([keys["deployer"]], stage="deployment", inputs=[w3.artifact()],
-                       outputs=[w3.artifact()], config={"endpoint": "local"}, release_version=release_version)
+                       outputs=[w3.artifact(), world.file_commits["aligned"]], config={"endpoint": "local"},
+                       release_version=release_version)
 
     # S6 inference: binds the serving key and runtime-check settings to the chain
     server_pub = Artifact.file("serving-key", sha256(keys["server"].public.to_pem()), kind="config")
     chain.attest_stage([keys["server"]], stage="inference", inputs=[w3.artifact()],
-                       outputs=[w3.artifact(), server_pub], config={"sampler_chunks_per_check": 64})
+                       outputs=[w3.artifact(), world.file_commits["aligned"], server_pub],
+                       config={"sampler_chunks_per_check": 64})
     return world

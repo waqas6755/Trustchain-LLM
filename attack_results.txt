@@ -1,14 +1,18 @@
 [not detected] No attack (false-positive check)           -                  all         0.0 ms  chain verified
-[    DETECTED] Direct weight edit (PoisonGPT)             LLM03 sc.2 / LLM04 P1, P6      3.8 ms  weights in <tmp>/w0/models/aligned do not match attested root for 'aligned'; changed tensors: ['layers.2.mlp.weight']
-[    DETECTED] Checkpoint / LoRA adapter substitution     LLM03 sc.5-6       P1, P3      1.3 ms  alignment-stage input check: root mismatch vs fine-tuning output
-[    DETECTED] Training-record injection after commit     LLM04              P1, P4      3.5 ms  root mismatch; modified=[42] appended=[500]
+[not detected] Benign re-shard (false-positive check)     -                  P1          5.6 ms  re-sharded model verified and loaded
+[    DETECTED] Direct weight edit (PoisonGPT)             LLM03 sc.2 / LLM04 P1, P6      4.3 ms  weights in <tmp>/w0/models/aligned do not match attested root for 'aligned'; changed tensors: ['layers.2.mlp.weight']
+[    DETECTED] Checkpoint / LoRA adapter substitution     LLM03 sc.5-6       P1, P3      1.1 ms  alignment-stage input check: root mismatch vs fine-tuning output
+[    DETECTED] Training-record injection after commit     LLM04              P1, P4      3.4 ms  root mismatch; modified=[42] appended=[500]
 [    DETECTED] Forged dataset-membership claim            LLM04              P4          0.1 ms  forged record rejected; honest proof size 304 B
-[    DETECTED] Skipped lifecycle stage                    LLM03              P3          1.3 ms  stage #3 (deployment): sequence number 4 != 3 (reordered or removed stage)
-[    DETECTED] Attestation tampering                      LLM03              P2          1.5 ms  stage #1 (pre-training): 0 valid signature(s) from authorised signers, 1 required
-[    DETECTED] Forged attestation (unauthorised key)      LLM03              P2          1.3 ms  stage #4 (deployment): 0 valid signature(s) from authorised signers, 1 required
-[    DETECTED] In-memory weight edit at inference         LLM04              P6         46.0 ms  sampled detection 28/200 = 0.14 (theory 0.17, m=96, b=1, r=16); full sweep finds it
-[    DETECTED] Weight swap between check and load         LLM03 sc.2         P1, P6      4.2 ms  weights loaded into memory from <tmp>/w8/models/aligned do not match attested root for 'aligned'
-[    DETECTED] Rollback to older release                  LLM03              P3          1.3 ms  release version 1 below minimum 2 (rollback)
-[    DETECTED] Data poisoned before signing (backdoor)    LLM04              P5          1.4 ms  stage #2 (fine-tuning): dataset 'sft-data' has a FAIL verdict by trigger-token (25 records flagged)
-[    DETECTED] Unaudited dataset beside an audited one    LLM04              P5          1.5 ms  stage #2 (fine-tuning): dataset 'sft-extra' has 0 passing audit(s) from distinct auditors, 1 required
-[    DETECTED] Hidden FAIL plus lax second audit          LLM04              P5          1.6 ms  stage #2 (fine-tuning): dataset 'sft' has a FAIL verdict by trigger-token (100 records flagged); stage #2 (fine-tuning): audit 879b9d949c11 does not count: detector 'trigger-token' with rule {'limit': 1.0, 'type': 'max-flag-rate'} is not allowed by the policy
+[    DETECTED] Skipped lifecycle stage                    LLM03              P3          1.5 ms  stage #3 (deployment): sequence number 4 != 3 (reordered or removed stage)
+[    DETECTED] Attestation tampering                      LLM03              P2          2.1 ms  stage #1 (pre-training): 0 valid signature(s) from authorised signers, 1 required
+[    DETECTED] Forged attestation (unauthorised key)      LLM03              P2          2.3 ms  stage #4 (deployment): 0 valid signature(s) from authorised signers, 1 required
+[    DETECTED] In-memory weight edit at inference         LLM04              P6         47.6 ms  sampled detection 28/200 = 0.14 (theory 0.17, m=96, b=1, r=16); full sweep finds it
+[    DETECTED] Weight swap between check and load         LLM03 sc.2         P1, P6      6.6 ms  weights loaded into memory from <tmp>/w8/models/aligned do not match attested root for 'aligned'
+[    DETECTED] Config edit, weights unchanged             LLM03              P1, P6      2.5 ms  model files in <tmp>/w9/models/aligned do not match the manifest: ['changed: config.json']
+[    DETECTED] Tokenizer edit (swapped token IDs)         LLM03              P1, P6      2.5 ms  model files in <tmp>/w10/models/aligned do not match the manifest: ['changed: tokenizer.json']
+[    DETECTED] Added remote-code file                     LLM03              P1, P6      2.5 ms  model files in <tmp>/w11/models/aligned do not match the manifest: ['unexpected: modeling_toy.py']
+[    DETECTED] Rollback to older release                  LLM03              P3          1.4 ms  release version 1 below minimum 2 (rollback)
+[    DETECTED] Data poisoned before signing (backdoor)    LLM04              P5          1.7 ms  stage #2 (fine-tuning): dataset 'sft-data' has a FAIL verdict by trigger-token (25 records flagged)
+[    DETECTED] Unaudited dataset beside an audited one    LLM04              P5          2.2 ms  stage #2 (fine-tuning): dataset 'sft-extra' has 0 passing audit(s) from distinct auditors, 1 required
+[    DETECTED] Hidden FAIL plus lax second audit          LLM04              P5          1.9 ms  stage #2 (fine-tuning): dataset 'sft' has a FAIL verdict by trigger-token (100 records flagged); stage #2 (fine-tuning): audit 85e38361b111 does not count: detector 'trigger-token' with rule {'limit': 1.0, 'type': 'max-flag-rate'} is not allowed by the policy

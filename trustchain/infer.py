@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import random
+import tempfile
 from dataclasses import dataclass
 from math import comb
 from typing import Any, Callable, Mapping
@@ -27,6 +28,7 @@ from .chain import Chain, statement_of
 from .dsse import sign_envelope, valid_signers
 from .hashing import canonical_json, hash_leaf, sha256
 from .keys import PublicKey, SigningKey
+from .modelfiles import KIND as FILES_KIND, check_model_files, remove_staged, stage_verified_copy
 from .verify import Policy, RollbackGuard, verify_chain
 from .weights import (
     WeightCommitment,
@@ -72,6 +74,7 @@ def verify_and_load(
     precheck_files: bool = False,
     rollback_state: str | None = None,
     extra_audits: list | None = None,
+    require_model_files: bool = True,
 ) -> tuple[Any, WeightCommitment, str]:
     """Verify the chain, load the model with ``loader(model_dir)`` (for example
     ``AutoModelForCausalLM.from_pretrained``), then commit the loaded tensors
@@ -82,6 +85,11 @@ def verify_and_load(
     mapping itself, or the HF save-ready ``state_dict``). ``precheck_files``
     also hashes the files before loading (rejects early, costs one more pass).
     ``rollback_state`` is the path of a ``RollbackGuard`` state file.
+    Configuration, tokenizer and other non-weight files are checked against the
+    model-files manifest attested beside the weights (``modelfiles``); the
+    framework then loads from a private copy made from the checked bytes, so a
+    later write to ``model_dir`` cannot reach it. ``require_model_files=False``
+    accepts chains that attest weights only (v0.2 and earlier).
     Without a ``loader`` only the files are checked and None is returned.
 
     Returns (model or None, weight commitment of what was checked, chain head)."""
@@ -98,6 +106,10 @@ def verify_and_load(
         raise IntegrityError("final stage attests no weights artifact")
     art = weights[0]
     cs = int(art.annotations.get("chunkSize"))
+    files_art = next((a for a in res.final_outputs
+                      if a.kind == FILES_KIND and a.annotations.get("weights") == art.name), None)
+    if files_art is None and require_model_files:
+        raise IntegrityError(f"final stage attests no model files (config, tokenizer) for {art.name!r}")
 
     def matches(wc: WeightCommitment) -> bool:
         return wc.root.hex() == art.digest[MERKLE_ALG] and wc.n == art.annotations.get("n")
@@ -107,8 +119,22 @@ def verify_and_load(
         if not matches(wc):
             raise IntegrityError(f"weights in {model_dir} do not match attested root for {art.name!r}")
         if loader is None:
+            if files_art is not None:
+                probs = check_model_files(model_dir, files_art)
+                if probs:
+                    raise IntegrityError(f"model files in {model_dir} do not match the manifest: {probs}")
             return None, wc, res.head
-    model = loader(model_dir)
+    if files_art is not None:
+        staged = tempfile.mkdtemp(prefix="tc-load-")
+        try:
+            probs = stage_verified_copy(model_dir, files_art, staged)
+            if probs:
+                raise IntegrityError(f"model files in {model_dir} do not match the manifest: {probs}")
+            model = loader(staged)
+        finally:
+            remove_staged(staged)
+    else:
+        model = loader(model_dir)
     state = (get_state or _default_state)(model)
     wc = commit_state_dict(art.name, state, cs)
     if not matches(wc):

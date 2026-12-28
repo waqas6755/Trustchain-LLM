@@ -1,4 +1,4 @@
-# TrustChain-LLM (prototype v0.2)
+# TrustChain-LLM (prototype v0.3)
 
 Code for the paper *TrustChain-LLM: End-to-End Cryptographic Provenance and Integrity for the Large Language Model Lifecycle* (W. Ahmed and R. Saleem Butt). Repository: https://github.com/waqas6755/Trustchain-LLM
 
@@ -95,6 +95,21 @@ rule = fisher_rule(calib_flagged=5, calib_n=5000, alpha=0.01)
 policy.allowed_audits = [{"detector": "perplexity", "rule": rule}]
 Auditor(auditor_key, detector, rule=rule).audit(chain, "data-collection", corpus.artifact(), docs)
 ```
+
+## Changes in v0.3
+
+* Non-weight model files (`config.json`, tokenizer files,
+  `generation_config.json`, custom code) are committed as one exact manifest
+  beside the weights (`trustchain.modelfiles`); `TrustChainCallback.finalize`
+  adds it by default. A changed, missing or added file fails verification.
+* `verify_and_load` checks the manifest and lets the framework load from a
+  private copy made from the checked bytes, so a write to the model directory
+  during loading cannot reach it. Weight shards and the shard index are
+  excluded from the manifest, so a benign re-shard still verifies.
+* Chains from v0.2 and earlier attest weights only; load them with
+  `require_model_files=False`.
+* Attack suite: 16 attacks plus two no-attack controls (adds a config edit,
+  a tokenizer edit, an added remote-code file and a benign re-shard).
 
 ## Changes in v0.2
 

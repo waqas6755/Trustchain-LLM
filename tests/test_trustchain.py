@@ -137,6 +137,7 @@ def test_detection_probability():
 
 def test_attack_suite_all_detected_no_false_positive():
     results = run_all(verbose=False)
-    baseline, attacks = results[0], results[1:]
-    assert not baseline.detected
+    controls = [r for r in results if "false-positive check" in r.attack]
+    attacks = [r for r in results if r not in controls]
+    assert len(controls) == 2 and not any(r.detected for r in controls)
     assert all(r.detected for r in attacks), [r for r in attacks if not r.detected]

@@ -303,18 +303,91 @@ def hidden_fail_lax_rule(tmp: str) -> AttackResult:
     return AttackResult("Hidden FAIL plus lax second audit", "LLM04", "P5", *_timed(check))
 
 
+def _load_attempt(world: World) -> tuple[bool, str]:
+    d = world.model_dirs["aligned"]
+
+    def loader(md: str):
+        return load_safetensors_numpy(os.path.join(md, "model.safetensors"))
+    try:
+        verify_and_load(d, world.chain.dir, world.policy, loader=loader)
+        return False, "loaded"
+    except IntegrityError as e:
+        return True, str(e).splitlines()[0]
+
+
+def config_edit(world: World) -> AttackResult:
+    """Change behaviour without touching weights: double rope_theta in config.json."""
+    p = os.path.join(world.model_dirs["aligned"], "config.json")
+    with open(p) as f:
+        cfg = json.load(f)
+    cfg["rope_theta"] *= 2
+    with open(p, "w") as f:
+        json.dump(cfg, f, sort_keys=True)
+    return AttackResult("Config edit, weights unchanged", "LLM03", "P1, P6", *_timed(lambda: _load_attempt(world)))
+
+
+def tokenizer_edit(world: World) -> AttackResult:
+    """Swap the IDs of 'yes' and 'no' in the tokenizer."""
+    p = os.path.join(world.model_dirs["aligned"], "tokenizer.json")
+    with open(p) as f:
+        tok = json.load(f)
+    v = tok["model"]["vocab"]
+    v["yes"], v["no"] = v["no"], v["yes"]
+    with open(p, "w") as f:
+        json.dump(tok, f, sort_keys=True)
+    return AttackResult("Tokenizer edit (swapped token IDs)", "LLM03", "P1, P6", *_timed(lambda: _load_attempt(world)))
+
+
+def added_code_file(world: World) -> AttackResult:
+    """Drop a custom modeling file that trust_remote_code would execute."""
+    with open(os.path.join(world.model_dirs["aligned"], "modeling_toy.py"), "w") as f:
+        f.write("import os  # attacker code\n")
+    return AttackResult("Added remote-code file", "LLM03", "P1, P6", *_timed(lambda: _load_attempt(world)))
+
+
+def benign_reshard(world: World) -> AttackResult:
+    """Not an attack: split the weights into two shards plus an index. The
+    tensors are unchanged, so the chain must still verify and load."""
+    d = world.model_dirs["aligned"]
+    w = load_safetensors_numpy(os.path.join(d, "model.safetensors"))
+    os.remove(os.path.join(d, "model.safetensors"))
+    names = sorted(w)
+    half = len(names) // 2
+    shards = {"model-00001-of-00002.safetensors": names[:half], "model-00002-of-00002.safetensors": names[half:]}
+    index = {"metadata": {}, "weight_map": {}}
+    for fn, ns in shards.items():
+        save_safetensors_numpy(os.path.join(d, fn), {n: w[n] for n in ns})
+        index["weight_map"].update({n: fn for n in ns})
+    with open(os.path.join(d, "model.safetensors.index.json"), "w") as f:
+        json.dump(index, f)
+
+    def check():
+        def loader(md: str):
+            out = {}
+            for fn in shards:
+                out.update(load_safetensors_numpy(os.path.join(md, fn)))
+            return out
+        try:
+            verify_and_load(d, world.chain.dir, world.policy, loader=loader)
+            return False, "re-sharded model verified and loaded"
+        except IntegrityError as e:
+            return True, str(e).splitlines()[0]
+    return AttackResult("Benign re-shard (false-positive check)", "-", "P1", *_timed(check))
+
+
 def run_all(verbose: bool = True) -> list[AttackResult]:
     out: list[AttackResult] = []
     tmp = tempfile.mkdtemp(prefix="tc-attacks-")
     try:
         per_world = [weight_edit, checkpoint_substitution, record_injection, subset_forgery,
                      skipped_stage, payload_tamper, forged_attestation, runtime_memory_edit,
-                     swap_during_load]
+                     swap_during_load, config_edit, tokenizer_edit, added_code_file]
         # baseline: an untouched lifecycle must verify (no false positive)
         base = build_lifecycle(os.path.join(tmp, "baseline"))
         res = verify_chain(base.chain.records(), base.policy)
         out.append(AttackResult("No attack (false-positive check)", "-", "all", not res.ok,
                                 "chain verified" if res.ok else res.errors[0], 0.0))
+        out.append(benign_reshard(build_lifecycle(os.path.join(tmp, "reshard"))))
         for i, fn in enumerate(per_world):
             out.append(fn(build_lifecycle(os.path.join(tmp, f"w{i}"))))
         out.append(rollback(tmp))

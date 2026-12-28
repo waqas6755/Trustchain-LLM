@@ -25,6 +25,7 @@ from .attestation import MERKLE_ALG, Artifact
 from .chain import Chain
 from .data import verify_records
 from .keys import SigningKey
+from .modelfiles import commit_model_files
 from .weights import DEFAULT_CHUNK, WeightCommitment, commit_safetensors, commit_state_dict
 
 try:  # transformers is optional at import time
@@ -98,7 +99,8 @@ class TrustChainCallback(_Base):
                  verify_input_weights: bool = True, code_digest: bytes | None = None,
                  release_version: int | None = None,
                  input_records: dict | None = None,
-                 preverified: tuple[Any, WeightCommitment] | None = None):
+                 preverified: tuple[Any, WeightCommitment] | None = None,
+                 commit_files: bool = True):
         """``input_records``: dataset artifact name -> the records the trainer
         will read; each is re-checked against its attested root at train start.
         ``preverified``: (model, commitment) from ``verify_and_load``. The input
@@ -112,6 +114,7 @@ class TrustChainCallback(_Base):
         self.code_digest, self.release_version = code_digest, release_version
         self.input_records = dict(input_records or {})
         self.preverified = preverified
+        self.commit_files = commit_files
         self.checkpoints: list[dict] = []
         self.timings: dict[str, float] = {}
 
@@ -164,11 +167,14 @@ class TrustChainCallback(_Base):
     def finalize(self, model_dir: str) -> dict:
         t0 = time.perf_counter()
         wc = commit_safetensors(self.output_name, model_dir, self.chunk_size)
+        outputs = [wc.artifact(kind=self.output_kind)]
+        if self.commit_files:  # config, tokenizer, generation settings, custom code
+            outputs.append(commit_model_files(f"{self.output_name}/files", model_dir, weights=self.output_name))
         self.timings["final_commit_s"] = time.perf_counter() - t0
         cfg = {**self.config, "checkpoints": self.checkpoints}
         env = self.chain.attest_stage(
             self.signers, stage=self.stage, inputs=self.inputs,
-            outputs=[wc.artifact(kind=self.output_kind)], code_digest=self.code_digest,
+            outputs=outputs, code_digest=self.code_digest,
             config=cfg, audits=self.audits, release_version=self.release_version,
         )
         return {"envelope": env, "commitment": wc, "timings": dict(self.timings)}

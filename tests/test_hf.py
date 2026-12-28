@@ -79,3 +79,34 @@ def test_callback_rejects_tampered_model(tmp_path):
         loaded.lm_head.weight[0, 0] += 1e-3
     with pytest.raises(RuntimeError, match="does not match attested input"):
         _callback(tmp_path, art).on_train_begin(None, None, None, model=loaded)
+
+
+def test_finalize_commits_config_and_verified_load_uses_it(tmp_path):
+    """v0.3: finalize attests config.json etc.; verify_and_load loads with
+    from_pretrained from the checked copy and rejects an edited config."""
+    import json
+    import os
+
+    from trustchain.infer import IntegrityError, verify_and_load
+    from trustchain.verify import Policy, StageRule
+
+    m = _gpt2_tied()
+    out = tmp_path / "m"
+    m.save_pretrained(out)
+    key = SigningKey.generate()
+    chain = Chain.create(str(tmp_path / "chain"), "hf-test")
+    cb = TrustChainCallback(chain, [key], stage="deployment", inputs=[], output_name="m")
+    res = cb.finalize(str(out))
+    kinds = [a["annotations"]["kind"] for a in json.loads(
+        __import__("base64").b64decode(res["envelope"]["payload"]))["subject"]]
+    assert kinds == ["weights", "model-files"]
+    pol = Policy("hf-test", ["deployment"], {"deployment": StageRule(signers=[key.keyid])},
+                 {key.keyid: key.public})
+    model, wc, _ = verify_and_load(str(out), chain.dir, pol,
+                                   loader=transformers.AutoModelForCausalLM.from_pretrained)
+    assert wc.root == commit_safetensors("m", str(out)).root
+    cfg = json.loads((out / "config.json").read_text())
+    cfg["n_positions"] = 32
+    (out / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises(IntegrityError, match="config.json"):
+        verify_and_load(str(out), chain.dir, pol, loader=transformers.AutoModelForCausalLM.from_pretrained)
